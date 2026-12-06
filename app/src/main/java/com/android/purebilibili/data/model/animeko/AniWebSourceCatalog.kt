@@ -33,32 +33,27 @@ data class AniWebSourceConfig(
 object AniWebSourceCatalog {
 
     /**
-     * ★ 2026-10 实测清单(中国直连, 见 README「番剧源实测」)。
-     *   两个测试番剧交叉验证：**孤独摇滚** + **进击的巨人**。
+     * 网页版番剧站源清单。
      *
-     * 判定标准: 搜索页 200 且能定位到条目链接(非 Cloudflare 挑战页、非超时)。
-     * 17 个源对两部番剧均搜索可达。
-     * 全链路抽查(`搜索→详情→播放页`)确认下列源可抠出 m3u8 直链:
-     *   叽哔动漫 / 番茄动漫 / ssrfun / 追剧影院 / 樱之空动漫 / 影视森林
+     * ★ 2026-12 全量复测重排(脚本 probe_webfull2.mjs, 三跳复刻: 搜索→详情→播放页):
+     *   下列 6 个站点走「标准 MacCMS 模板 + player_aaaa 明文 url」，
+     *   播放页能直接抠出 m3u8，延迟 1.3~5.4s，全部保留并前置:
+     *     叽哔动漫 / 番茄动漫 / 动漫共和国 / ssrfun / 影视森林 / 追剧影院
      *
-     * 下列源搜索与详情都通, 但播放页直链是「播放器标识+加密串」形态
-     * (如微动漫 player_aaaa.url = "yinghuazy_8505b652e724..."), 静态抓取拿不到,
-     * 需按站补播放器解析规则 —— 保留在清单里备用:
-     *   微动漫 / 樱花动漫 / 异世界动漫 / 七色番 / 蚂蚁影视 / 森之屋动漫
-     *   / girigiri愛动漫 / 樱花风车动漫
-     *
-     * 已淘汰(不再保留):
-     *   - E-ACG(eacg1.com)        → HTTP 403(反爬)
-     *   - 去看吧(11kt.net)         → HTTP 403
-     *   - 新优酷(youknow.tv)       → HTTP 403
-     *   - 嘀嗒影视(didahd.pro)     → Cloudflare "Just a moment" 挑战页
-     *   - girigiri 主域 / hanime1  → 连接超时(被墙)
-     *   - 稀饭动漫/热播之家/MX动漫/萌番/次元城/迷影社/橘子/佩可爱/新动漫网
-     *     /酱紫社/风铃/米粒/高清点播/MiFun/中国动漫网/饭团  → 搜索页无结果
-     *   - 蜜柑计划/动漫花园/末日动漫/acgnx 等 RSS 归入 btSources 处理
+     * ★ 2026-12 淘汰(播放器加密或空线路, 静态抓取永远拿不到直链, 不再占源位):
+     *   - 森之屋 senfun.in      → 播放页无 player_aaaa、全文无 .m3u8（自研播放器）
+     *   - 樱花动漫 yinghuazz.com → 播放页 line sid=1 的 url 字段是空串
+     *   - 异世界 dmmiku.com     → url = "Tuzimi-1743570003"（播放器标识+密文）
+     *   - 热播之家 rebozj.pro   → encrypt:3 + 十六进制密文
+     *   - 秋之动漫 akianime.cc  → url = "Doki-<长hash>"（私有协议）
+     *   - 樱花风车 605dm.com    → 搜索页无结果
+     *   - 微动漫/七色番/嘀哩嘀哩/海星/girigiri → 搜索页链接数 0
+     *   - 樱之空 skr2.cc        → HTTP 403；蚂蚁 mayi520.cc → fetch failed
+     *   - E-ACG / 去看吧 / 新优酷 / 嘀嗒 → HTTP 403 或 Cloudflare 挑战页
+     *   - 稀饭/2k/anonime7/海星/樱花(yinhuadm.xyz)/lumanman → 搜索页无结果或 404
      */
     val sources: List<AniWebSourceConfig> = listOf(
-        // ---- 全链路实测可出直链的源(优先) ----
+        // ---- 2026-12 实测「标准 MacCMS + 明文 m3u8」可出直链的源(按延迟升序) ----
         AniWebSourceConfig(
             id = "web_jibi", name = "叽哔动漫",
             homepage = "https://www.jibi.cc",
@@ -72,6 +67,17 @@ object AniWebSourceCatalog {
             useOnlyFirstWord = true,
         ),
         AniWebSourceConfig(
+            id = "web_dmghg", name = "动漫共和国",
+            homepage = "https://www.dmghg1.com",
+            searchUrl = "https://www.dmghg1.com/index.php/vod/search.html?wd={keyword}",
+            useOnlyFirstWord = true,
+        ),
+        AniWebSourceConfig(
+            id = "web_hc34567", name = "影视森林",
+            homepage = "http://www.hc34567.com",
+            searchUrl = "http://www.hc34567.com/hcvodsearch/{keyword}----------1---.html",
+        ),
+        AniWebSourceConfig(
             id = "web_ssrfun", name = "ssrfun",
             homepage = "https://www.ssrfun.com",
             searchUrl = "https://www.ssrfun.com/vodsearch/-------------.html?wd={keyword}",
@@ -81,77 +87,6 @@ object AniWebSourceCatalog {
             homepage = "https://pzlyw.com",
             searchUrl = "https://pzlyw.com/vodsearch/{keyword}----------1---.html",
         ),
-        AniWebSourceConfig(
-            id = "web_skr2", name = "樱之空动漫",
-            homepage = "https://skr.skr2.cc:666",
-            searchUrl = "https://skr.skr2.cc:666/vodsearch/-------------/?wd={keyword}&submit=",
-        ),
-        // ---- 搜索可达、链路结构不同(详情页需再多一跳), 保留备用 ----
-        AniWebSourceConfig(
-            id = "web_7sefun", name = "七色番",
-            homepage = "https://www.7sefun.top",
-            searchUrl = "https://www.7sefun.top/vodsearch/-------------.html?wd={keyword}",
-        ),
-        AniWebSourceConfig(
-            id = "web_senfun", name = "森之屋动漫",
-            homepage = "https://senfun.in",
-            searchUrl = "https://senfun.in/search.html?wd={keyword}",
-        ),
-        AniWebSourceConfig(
-            id = "web_wedm", name = "微动漫",
-            homepage = "https://www.vdm5.com",
-            searchUrl = "https://www.vdm5.com/search_-------------.html?wd={keyword}",
-        ),
-        AniWebSourceConfig(
-            id = "web_yinghua2", name = "樱花动漫",
-            homepage = "https://www.yinghua2.com",
-            searchUrl = "https://www.yinghua2.com/index.php/vod/search.html?wd={keyword}",
-        ),
-        AniWebSourceConfig(
-            id = "web_dmmiku", name = "异世界动漫",
-            homepage = "https://www.dmmiku.com",
-            searchUrl = "https://www.dmmiku.com/index.php/vod/search.html?wd={keyword}&submit=",
-            useOnlyFirstWord = true,
-        ),
-        AniWebSourceConfig(
-            id = "web_mayi520", name = "蚂蚁影视",
-            homepage = "https://www.mayi520.cc",
-            searchUrl = "https://www.mayi520.cc/vodsearch/-------------.html?wd={keyword}&sq=yes",
-        ),
-        AniWebSourceConfig(
-            id = "web_605dm", name = "樱花风车动漫",
-            homepage = "https://www.605dm.com",
-            searchUrl = "https://www.605dm.com/search/-------------.html?wd={keyword}&submit=",
-        ),
-        AniWebSourceConfig(
-            id = "web_akianime", name = "秋之动漫",
-            homepage = "https://www.akianime.cc",
-            searchUrl = "https://www.akianime.cc/bgmsearch/-------------.html?wd={keyword}",
-        ),
-        // 2026-10 保留原清单中实测仍可达的源
-        AniWebSourceConfig(
-            id = "web_girigiri", name = "girigiri愛动漫",
-            homepage = "https://ani.girigirilove.com",
-            searchUrl = "https://ani.girigirilove.com/search/-------------/?wd={keyword}",
-        ),
-        AniWebSourceConfig(
-            id = "web_haixing", name = "海星动漫",
-            homepage = "https://www.haixingdmx.com",
-            searchUrl = "https://www.haixingdmx.com/s_all?ex=1&kw={keyword}",
-        ),
-        AniWebSourceConfig(
-            id = "web_dilidili", name = "嘀哩嘀哩",
-            homepage = "https://dilidili.io",
-            searchUrl = "https://dilidili.io/search?q={keyword}",
-        ),
-        AniWebSourceConfig(
-            id = "web_hc34567", name = "影视森林",
-            homepage = "http://www.hc34567.com",
-            searchUrl = "http://www.hc34567.com/hcvodsearch/{keyword}----------1---.html",
-        ),
-        // ★ 2026-10 回归实测淘汰:
-        //   - 稀饭动漫(dm1.xfdm.pro)  → 搜索页 200 但无结果(该站已停更/改版)
-        //   - 新优酷(youknow.tv)      → HTTPError(403 反爬)
     )
 
     /** bt1.json 里的 BT 聚合站(RSS)。 */

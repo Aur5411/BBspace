@@ -32,53 +32,59 @@ data class AniOnlineCatalogSource(
  */
 object AniOnlineCatalog {
 
-    const val ID_LZIAPI = "online_lziapi"
+    // ---- 2026-12 全量复测后保留的源(三关键词交叉验证: 芙莉莲 / 孤独摇滚 / 胆大党) ----
+    const val ID_ZUIDA = "online_zuida"
+    const val ID_GUANGSU = "online_guangsu"
+    const val ID_BDZY = "online_bdzy"
+    const val ID_HNNIU = "online_hongniu"
+    const val ID_HNNIU3 = "online_hongniu3"
+    const val ID_HHZY = "online_hhzy"
+    const val ID_MDZY = "online_mdzy"
+    const val ID_HUYA = "online_huya"
+    const val ID_IQIYIZY = "online_iqiyizy"
+    const val ID_JINYING = "online_jinying"
     const val ID_FFZY = "online_ffzy"
     const val ID_FFZY5 = "online_ffzy5"
     const val ID_360ZY = "online_360zy"
-    const val ID_BFZY = "online_bfzy"
-    const val ID_HNNIU = "online_hongniu"
-    const val ID_HNNIU3 = "online_hongniu3"
-    const val ID_ZUIDA = "online_zuida"
-    const val ID_HUYA = "online_huya"
     const val ID_UNITY = "online_unity"
-    // ---- 2026-10 实测新增(见 README「番剧源实测」) ----
-    const val ID_JSZY = "online_jszy"
-    const val ID_P2100 = "online_p2100"
-    const val ID_JINYING = "online_jinying"
-    const val ID_HHZY = "online_hhzy"
-    const val ID_MDZY = "online_mdzy"
-    const val ID_IQIYIZY = "online_iqiyizy"
 
+    /**
+     * 在线采集源清单(按实测命中率 + 延迟排序)。
+     *
+     * ★ 2026-12 复测(脚本 verify_final.mjs / probe_round4.mjs, 关键词三连测):
+     *   下列 14 个源 `ac=detail&wd=` 全部 200 且 3/3 命中、均能拿到可播 m3u8
+     *   (多数返回 master playlist 的 #EXT-X-STREAM-INF, media3 可直接跟播)。
+     */
     val sources: List<AniOnlineCatalogSource> = listOf(
-        AniOnlineCatalogSource(ID_LZIAPI, "量子资源", "https://cj.lziapi.com"),
-        AniOnlineCatalogSource(ID_FFZY, "非凡资源", "https://api.ffzyapi.com"),
-        AniOnlineCatalogSource(ID_360ZY, "360资源", "https://360zy.com"),
-        // ---- 2026-09 实测新增(200 OK 且含 m3u8 播放串, 见 _probe_maccms.py) ----
-        AniOnlineCatalogSource(ID_BFZY, "暴风资源", "https://bfzyapi.com"),
-        AniOnlineCatalogSource(ID_HNNIU, "红牛资源", "https://www.hongniuzy2.com"),
         AniOnlineCatalogSource(ID_ZUIDA, "最大资源", "https://api.zuidapi.com"),
-        AniOnlineCatalogSource(ID_HUYA, "虎牙资源", "https://www.huyaapi.com"),
-        AniOnlineCatalogSource(ID_UNITY, "Unity资源", "https://api.ukuapi88.com"),
-        // ---- 2026-10 直连实测新增镜像(主域在某些网络下慢/被墙, 镜像另走一条线路) ----
-        AniOnlineCatalogSource(ID_FFZY5, "非凡资源·镜像", "https://ffzy5.tv"),
+        AniOnlineCatalogSource(ID_GUANGSU, "光速资源", "https://api.guangsuapi.com"),
+        AniOnlineCatalogSource(ID_BDZY, "哔嘀资源", "https://api.apibdzy.com"),
+        AniOnlineCatalogSource(ID_HNNIU, "红牛资源", "https://www.hongniuzy2.com"),
         AniOnlineCatalogSource(ID_HNNIU3, "红牛资源·镜像", "https://www.hongniuzy3.com"),
-        // ---- 2026-10 「孤独摇滚」专项实测新增(ac=detail&wd= 均直出 m3u8, 延迟 <2.5s) ----
-        AniOnlineCatalogSource(ID_JSZY, "极速资源", "https://jszyapi.com"),
-        AniOnlineCatalogSource(ID_P2100, "飘零资源", "https://p2100.net"),
-        AniOnlineCatalogSource(ID_JINYING, "金鹰资源", "https://jinyingzy.com"),
         AniOnlineCatalogSource(ID_HHZY, "豪华资源", "https://hhzyapi.com"),
         AniOnlineCatalogSource(ID_MDZY, "魔都资源", "https://www.mdzyapi.com"),
+        AniOnlineCatalogSource(ID_HUYA, "虎牙资源", "https://www.huyaapi.com"),
         AniOnlineCatalogSource(ID_IQIYIZY, "爱奇艺资源", "https://iqiyizyapi.com"),
-        // ★ 2026-10 实测淘汰(不再保留):
-        //   - 天堂资源 api.vodtv.cc / 天空资源 api.tiankongapi.com / 快云 kuaiyun-api.com
-        //     / 樱花资源 api.yhzyapi.com / 奶香 naixiangapi.com / ikun ikunzyapi.com
-        //     → URLError(域名不解析或连接被拒)
-        //   - 索尼 suoniapi.com / 无尽 api.wujinapi.me / 新浪 api.xinlangapi.com
-        //     → HTTP 403(反爬)
-        //   - 快看 kuaikan-api.com → HTTP 404(接口路径已变)
-        //   - 天涯 tyyszyapi.com / 卧龙 collect.wolongzyw.com / 闪电 sdzyapi.com
-        //     / 茅台 caiji.maotaizy.cc → 返回非 JSON(接口不可用于换源)
+        AniOnlineCatalogSource(ID_JINYING, "金鹰资源", "https://jinyingzy.com"),
+        AniOnlineCatalogSource(ID_FFZY, "非凡资源", "https://api.ffzyapi.com"),
+        AniOnlineCatalogSource(ID_FFZY5, "非凡资源·镜像", "https://ffzy5.tv"),
+        AniOnlineCatalogSource(ID_360ZY, "360资源", "https://360zy.com"),
+        AniOnlineCatalogSource(ID_UNITY, "Unity资源", "https://api.ukuapi88.com"),
+        // ★ 2026-12 实测淘汰(已从清单移除, 不要加回来):
+        //   - 量子资源 cj.lziapi.com      → fetch failed(约 9.8s 超时, 站点已下线)
+        //   - 暴风资源 bfzyapi.com        → fetch failed(约 9.8s 超时)
+        //   - 极速资源 jszyapi.com        → HTTP 403(反爬)
+        //   - 飘零资源 p2100.net          → 响应体是字面量 "closed"
+        //   - 无尽资源 api.wujinapi.me    → HTTP 403
+        //   - 天涯 tyyszyapi.com / 闪电 sdzyapi.com → 返回「暂不支持搜索」
+        //   - 茅台 caiji.maotaizy.cc      → 空响应
+        //   - 快看 kuaikan-api.com        → 返回加密串(非 JSON)
+        //   - ikanbot api.ikanbot.com     → HTTP 404
+        //   - 小猫咪 zy.xiaomaomi.cc      → HTTP 502
+        //   - 1080/电影天堂/如意/无极/虎牙镜像/模都/韩剧/黑木耳(非 JSON)/卧龙(非 JSON)
+        //     / 北汇/豆逼/搜播/DS → fetch failed 或非 JSON
+        //   - 天堂 api.vodtv.cc / 天空 / 快云 / 樱花 / 奶香 / ikun / 索尼 / 新浪
+        //     → 域名不解析或 403
     )
 
     val byId: Map<String, AniOnlineCatalogSource> = sources.associateBy { it.id }
@@ -274,4 +280,49 @@ object AniOnlineCatalog {
     /** 从播放组名里取第一个可读名（去掉 $$$ 分组）。 */
     fun firstPlayGroupName(playFrom: String): String =
         playFrom.split("$$$").firstOrNull { it.isNotBlank() }.orEmpty()
+
+    /**
+     * ★ 2026-12 新增：在多个播放组里挑「最可能直接能播」的那一组。
+     *
+     * 背景：同一部番常有 2~3 个播放组，例如：
+     *   - 非凡 / 非凡镜像: `feifan$$$ffm3u8`
+     *     → feifan 组是 `/share/xxxx` 分享页（还得再解析一次），ffm3u8 组是直链
+     *   - Unity: `ukyun$$$ukm3u8` —— 同样一组分享页、一组直链
+     *   - 光速: `gsyun$$$gsm3u8` —— gsyun 是 `/play/xxx`、gsm3u8 是 `.../index.m3u8`
+     * 旧实现固定只取第 0 组，于是拿到分享页后又多发一次请求，慢了整整一轮，
+     * 分享页改版就直接黑屏。这里按「组内是否含 .m3u8 直链」优先挑选。
+     *
+     * 排序：含 .m3u8 的组 > 含 .mp4 的组 > 第 0 组（保持原行为兜底）。
+     */
+    fun pickBestPlayGroup(
+        playFrom: String,
+        playUrl: String,
+    ): Pair<String, List<EpisodeEntry>> {
+        val froms = playFrom.split("$$$")
+        val groups = playUrl.split("$$$")
+        if (groups.size <= 1) {
+            return firstPlayGroupName(playFrom) to splitPlayUrls(playUrl)
+        }
+        var bestIndex = 0
+        var bestScore = -1
+        groups.forEachIndexed { index, raw ->
+            val entries = splitPlayUrls(raw)
+            if (entries.isEmpty()) return@forEachIndexed
+            val m3u8Count = entries.count { it.url.contains(".m3u8", ignoreCase = true) }
+            val mp4Count = entries.count { it.url.contains(".mp4", ignoreCase = true) }
+            // 直链越多越好；全是分享页时 m3u8Count/mp4Count 都是 0，得分 0
+            val score = when {
+                m3u8Count > 0 -> 200 + m3u8Count
+                mp4Count > 0 -> 100 + mp4Count
+                else -> 0
+            }
+            if (score > bestScore) {
+                bestScore = score
+                bestIndex = index
+            }
+        }
+        val groupName = froms.getOrNull(bestIndex)?.takeIf { it.isNotBlank() }
+            ?: firstPlayGroupName(playFrom)
+        return groupName to splitPlayUrls(groups[bestIndex])
+    }
 }

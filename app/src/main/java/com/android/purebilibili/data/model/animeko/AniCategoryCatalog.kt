@@ -104,4 +104,18 @@ object AniCategoryCatalog {
 
     /** 全部去重标签, 便于校验用。 */
     val allTags: List<String> = (primary + all.flatMap { it.tags }).distinct()
+
+    /**
+     * ★ 2026-12 新增: 年份筛选的可选项。
+     *
+     * 这里**不写死年份**, 而是按当前年份倒推。原因:
+     *   - 原来把 2026..2000 硬编码在 [all] 里, 跨年之后就永远差一年;
+     *   - 用户反馈「一进分类页全是 1990 年代的老番在前」, 根因是分类默认用
+     *     题材标签查, 服务端（无 sort 参数）返回的是相关性顺序, 老番权重高。
+     *     所以分类页改成「年份优先」: 默认选中年份 = 今年, 只在这个年份池里翻。
+     *
+     * @param nowYear 当前年份, 默认取系统时间（测试可注入）。
+     */
+    fun yearTags(nowYear: Int = java.time.Year.now().value): List<String> =
+        (nowYear downTo 2000).map { it.toString() }
 }

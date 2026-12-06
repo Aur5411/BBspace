@@ -31,6 +31,7 @@ import com.android.purebilibili.data.repository.ANI_REVIEW_PAGE_SIZE
 import com.android.purebilibili.data.model.animeko.AniEpisodeCommentPage
 import com.android.purebilibili.data.repository.AniResult
 import com.android.purebilibili.data.repository.AnimekoLocalRepository
+import com.android.purebilibili.data.model.animeko.ANI_SEASON_ID_LATEST
 import com.android.purebilibili.data.repository.AnimekoRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -50,6 +51,46 @@ private const val ANI_BROWSE_PAGE_SIZE = 30
 /** 本地缓存候选的源 id（与 AniBuiltinSources.ID_LOCAL_CACHE 保持一致）。 */
 private const val LOCAL_CACHE_ID = "local_cache"
 
+/**
+ * 新番封面预取的条数上限。
+ *
+ * 「最新」季度 = 最近 3 季聚合(实测约 200+ 条)、已按首播时间倒序,
+ * 3 列网格里 120 条 ≈ 40 行, 覆盖常态浏览深度; 再多就是白发请求。
+ */
+private const val SEASON_COVER_PREFETCH_LIMIT = 120
+
+/**
+ * 分类页一次点击最多连翻几页。
+ *
+ * 服务端一页 30 条里会混入少量异年条目（实测约 7%），若只取一页再过滤，
+ * 极端年份可能过滤完只剩个位数。连翻 3 页既能把首屏填满，又不会让点击
+ * 有明显的等待感（每页 ~200-400ms）。
+ */
+private const val ANI_CATEGORY_MAX_PAGES = 3
+
+/** 分类首屏「凑够这么多条就先返回」，不必把 3 页都翻完。 */
+private const val ANI_CATEGORY_MIN_ITEMS = 18
+
+/**
+ * 分类结果排序：新番优先。
+ *
+ * 服务端没有排序参数，返回的是相关性顺序；这里按 `airDate` 倒序，
+ * 空日期（未定档）排最后，同日期按评分高的在前。
+ */
+private val CATEGORY_SORT: Comparator<AniSubjectBrief> = Comparator { a, b ->
+    val da = a.airDate.take(10)
+    val db = b.airDate.take(10)
+    when {
+        da != db -> when {
+            da.isEmpty() -> 1
+            db.isEmpty() -> -1
+            else -> db.compareTo(da)
+        }
+
+        else -> (b.scoreOrNull ?: 0f).compareTo(a.scoreOrNull ?: 0f)
+    }
+}
+
 /** 搜索结果状态。 */
 sealed interface AniSearchState {
     data object Idle : AniSearchState
@@ -66,6 +107,13 @@ sealed interface AniDiscoverState {
         val hasMore: Boolean,
         val isLoadingMore: Boolean = false,
         val error: String? = null,
+        /**
+         * 下一次翻页要用的服务端 offset。
+         *
+         * ★ 2026-12: 推荐首屏改为「随机起点」，所以不能再像以前那样用
+         *   `items.size` 当 offset（那会让翻页跳回开头附近）。
+         */
+        val nextOffset: Int = 0,
     ) : AniDiscoverState
 
     data class Error(val message: String) : AniDiscoverState
@@ -78,18 +126,28 @@ sealed interface AniTrendsState {
     data class Error(val message: String) : AniTrendsState
 }
 
-/** 「分类」页签数据: 按标签浏览, 可翻页。 */
+/**
+ * 「分类」页签数据: 年份 + 题材浏览, 可翻页。
+ *
+ * ★ 2026-12 重构: 原来只有 `tag`（题材）, 服务端又没有排序参数,
+ *   导致一进来就是 1990 年代老番占屏。现在改成「年份优先」筛选:
+ *   [year] 是当前选中的年份（空串表示不限）, [tag] 是题材（空串表示不限）,
+ *   两者以 AND 语义拼给服务端 tags 参数。
+ */
 sealed interface AniCategoryState {
     data object Idle : AniCategoryState
     data object Loading : AniCategoryState
     data class Success(
         val tag: String,
+        val year: String,
         val items: List<AniSubjectBrief>,
+        /** 下一次翻页要用的服务端 offset(用原始返回条数推进, 不是过滤后的条数)。 */
+        val nextOffset: Int,
         val hasMore: Boolean,
         val isLoadingMore: Boolean = false,
     ) : AniCategoryState
 
-    data class Error(val tag: String, val message: String) : AniCategoryState
+    data class Error(val tag: String, val year: String, val message: String) : AniCategoryState
 }
 
 /** 「新番」页签: 季度列表 + 当前选中季度的番表。 */
@@ -258,9 +316,24 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     private var categoryMoreJob: kotlinx.coroutines.Job? = null
     private var seasonJob: kotlinx.coroutines.Job? = null
 
-    /** 首次进入番剧首页时懒加载一次；已有数据则不重复请求。 */
+    /**
+     * 本进程内是否已经随机换过推荐。
+     *
+     * 进程生命周期 = 一次「打开 App」。ViewModel 随 Activity 存活，
+     * 所以这个标记天然实现「每次开 App 换一批、同一次使用内不重复请求」。
+     */
+    private var discoverRandomized = false
+
+    /**
+     * 首次进入番剧首页时懒加载 —— **每次打开 App 换一批**。
+     *
+     * ★ 2026-12: 旧实现是「已有 Success 就直接 return」，于是同一进程里
+     *   推荐页永远停在第一次拉到的那 30 条，用户每次开 App 看到的都一样。
+     *   现在: 本进程（= 本次打开 App）还没随机过就随机换一批；
+     *   已经换过则复用缓存, 避免来回切页签反复请求。
+     */
     fun ensureDiscoverLoaded() {
-        if (_discoverState.value is AniDiscoverState.Success) return
+        if (_discoverState.value is AniDiscoverState.Success && discoverRandomized) return
         reloadDiscover()
     }
 
@@ -275,25 +348,55 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * 拉取番剧首页「推荐」首屏。
+     * 拉取番剧首页「推荐」首屏 —— **随机起点**。
      *
-     * ★ offset/limit 现在直接透传给服务端(它支持到 total=200),
-     *   修复了旧实现只在本地切片、永远只有 20 条的 bug。
+     * 服务端 `/v2/home/recommendations` 共 200 条且支持任意 offset,
+     * 但它是固定顺序（offset=0 永远是同一部）。为了「每次打开都不一样」,
+     * 这里在 [0, total - limit] 里随机取一个 30 对齐的起点,
+     * 再向后取满一页, 不够就从头补 —— 保证每次首屏都是不同的一批。
      */
     fun reloadDiscover() {
         discoverJob?.cancel()
         discoverMoreJob?.cancel()
         discoverJob = viewModelScope.launch {
             _discoverState.value = AniDiscoverState.Loading
-            when (val r = AnimekoRepository.recommendations(offset = 0, limit = ANI_BROWSE_PAGE_SIZE)) {
+            val limit = ANI_BROWSE_PAGE_SIZE
+
+            // 先探一次总数, 用来决定随机上限(失败就退回 0 起点, 不阻塞首屏)
+            val total = when (val probe = AnimekoRepository.recommendations(offset = 0, limit = 1)) {
+                is AniResult.Ok -> probe.value.total
+                is AniResult.Err -> 0
+            }
+            val maxStart = ((total - limit).coerceAtLeast(0) / limit) * limit
+            val startOffset = if (maxStart > 0) {
+                (kotlin.random.Random.nextInt(maxStart / limit + 1)) * limit
+            } else {
+                0
+            }
+
+            when (val r = AnimekoRepository.recommendations(offset = startOffset, limit = limit)) {
                 is AniResult.Ok -> {
-                    val items = r.value.items.toDiscoverItems()
+                    var items = r.value.items.toDiscoverItems()
+                    var next = startOffset + r.value.items.size
+                    // 起点靠后时尾部可能不满一页, 从头补, 避免首屏稀稀拉拉
+                    if (items.size < limit && startOffset > 0) {
+                        when (val head = AnimekoRepository.recommendations(offset = 0, limit = limit)) {
+                            is AniResult.Ok -> {
+                                items = (items + head.value.items.toDiscoverItems()).distinctBy { it.id }
+                                next = head.value.items.size
+                            }
+
+                            is AniResult.Err -> Unit
+                        }
+                    }
+                    discoverRandomized = true
                     _discoverState.value = if (items.isEmpty()) {
                         AniDiscoverState.Error("暂无推荐内容")
                     } else {
                         AniDiscoverState.Success(
                             items = items,
                             hasMore = AnimekoRepository.hasMoreRecommendations(r.value, items.size),
+                            nextOffset = next,
                         )
                     }
                 }
@@ -310,14 +413,17 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         discoverMoreJob?.cancel()
         discoverMoreJob = viewModelScope.launch {
             _discoverState.value = current.copy(isLoadingMore = true)
-            val offset = current.items.size
-            when (val r = AnimekoRepository.recommendations(offset = offset, limit = ANI_BROWSE_PAGE_SIZE)) {
+            when (val r = AnimekoRepository.recommendations(
+                offset = current.nextOffset,
+                limit = ANI_BROWSE_PAGE_SIZE,
+            )) {
                 is AniResult.Ok -> {
                     val fresh = r.value.items.toDiscoverItems()
                     val merged = (current.items + fresh).distinctBy { it.id }
                     _discoverState.value = AniDiscoverState.Success(
                         items = merged,
                         hasMore = AnimekoRepository.hasMoreRecommendations(r.value, merged.size),
+                        nextOffset = current.nextOffset + r.value.items.size,
                     )
                 }
 
@@ -371,20 +477,35 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
 
     // ---- 分类 ----
 
-    /** 选中某个分类标签并加载首页。 */
-    fun selectCategory(tag: String) {
+    /**
+     * 选中某个分类并加载首页。
+     *
+     * @param tag  题材标签, 空串表示不限。
+     * @param year 年份(如 "2026"), 空串表示不限。默认由 UI 传入「今年」。
+     *
+     * ★ 2026-12 重构点: 旧实现只认题材标签, 而服务端**没有排序参数**
+     *   (sortBy 只接受 RELEVANCE, 实测其它枚举值全部 400), 于是「剧情」这类
+     *   大标签返回的第一屏被 1990 年代老番占据, 新番埋到几十页之后。
+     *   现在改成「年份优先」: 年份与题材都拼进 tags(AND 语义), 再在客户端
+     *   按 airDate 精确过滤掉服务端混进来的异年条目(实测约 7%),
+     *   并按播出日期倒序排, 保证第一屏就是最新的一批。
+     */
+    fun selectCategory(tag: String, year: String) {
         categoryJob?.cancel()
         categoryMoreJob?.cancel()
         _categoryState.value = AniCategoryState.Loading
         categoryJob = viewModelScope.launch {
-            when (val r = AnimekoRepository.browseByTags(listOf(tag), offset = 0)) {
+            when (val r = loadCategoryPage(tag = tag, year = year, startOffset = 0)) {
                 is AniResult.Ok -> _categoryState.value = AniCategoryState.Success(
                     tag = tag,
-                    items = r.value,
-                    hasMore = r.value.size >= ANI_BROWSE_PAGE_SIZE,
+                    year = year,
+                    items = r.value.items,
+                    nextOffset = r.value.nextOffset,
+                    hasMore = r.value.hasMore,
                 )
 
-                is AniResult.Err -> _categoryState.value = AniCategoryState.Error(tag, r.message)
+                is AniResult.Err -> _categoryState.value =
+                    AniCategoryState.Error(tag, year, r.message)
             }
         }
     }
@@ -396,16 +517,20 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         categoryMoreJob?.cancel()
         categoryMoreJob = viewModelScope.launch {
             _categoryState.value = current.copy(isLoadingMore = true)
-            when (val r = AnimekoRepository.browseByTags(
-                tags = listOf(current.tag),
-                offset = current.items.size,
+            when (val r = loadCategoryPage(
+                tag = current.tag,
+                year = current.year,
+                startOffset = current.nextOffset,
             )) {
                 is AniResult.Ok -> {
-                    val merged = (current.items + r.value).distinctBy { it.id }
+                    val merged = (current.items + r.value.items).distinctBy { it.id }
+                        .sortedWith(CATEGORY_SORT)
                     _categoryState.value = AniCategoryState.Success(
                         tag = current.tag,
+                        year = current.year,
                         items = merged,
-                        hasMore = r.value.size >= ANI_BROWSE_PAGE_SIZE,
+                        nextOffset = r.value.nextOffset,
+                        hasMore = r.value.hasMore,
                     )
                 }
 
@@ -413,6 +538,59 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                     current.copy(isLoadingMore = false)
             }
         }
+    }
+
+    /** 一次分类查询的结果(已过滤 + 已排序)。 */
+    private data class CategoryPage(
+        val items: List<AniSubjectBrief>,
+        val nextOffset: Int,
+        val hasMore: Boolean,
+    )
+
+    /**
+     * 拉一页分类数据。
+     *
+     * 服务端单页 30 条里常混着异年条目, 只取一页可能过滤完剩不下几个,
+     * 所以这里最多连翻 [ANI_CATEGORY_MAX_PAGES] 页, 凑够 [ANI_CATEGORY_MIN_ITEMS]
+     * 或有数据就先返回 —— 用户看到的是「一屏有内容」而不是空白。
+     *
+     * [nextOffset] 用**服务端原始条数**推进, 不能用过滤后的条数, 否则会漏页。
+     */
+    private suspend fun loadCategoryPage(
+        tag: String,
+        year: String,
+        startOffset: Int,
+        minItems: Int = ANI_CATEGORY_MIN_ITEMS,
+    ): AniResult<CategoryPage> {
+        val tags = buildList {
+            if (year.isNotBlank()) add(year)
+            if (tag.isNotBlank()) add(tag)
+        }
+        if (tags.isEmpty()) return AniResult.Err("「全部年份」需要先选一个题材")
+
+        var offset = startOffset
+        var hasMore = true
+        val acc = mutableListOf<AniSubjectBrief>()
+
+        repeat(ANI_CATEGORY_MAX_PAGES) {
+            val page = when (val r = AnimekoRepository.browseByTags(tags, offset = offset)) {
+                is AniResult.Ok -> r.value
+                is AniResult.Err -> {
+                    return if (acc.isEmpty()) {
+                        AniResult.Err(r.message)
+                    } else {
+                        AniResult.Ok(CategoryPage(acc.sortedWith(CATEGORY_SORT), offset, hasMore))
+                    }
+                }
+            }
+            offset += page.size
+            hasMore = page.size >= ANI_BROWSE_PAGE_SIZE
+            acc += page.filter { year.isBlank() || it.yearLabel == year }
+            if (acc.size >= minItems || !hasMore) {
+                return AniResult.Ok(CategoryPage(acc.sortedWith(CATEGORY_SORT), offset, hasMore))
+            }
+        }
+        return AniResult.Ok(CategoryPage(acc.sortedWith(CATEGORY_SORT), offset, hasMore))
     }
 
     // ---- 新番 ----
@@ -427,7 +605,9 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                         is AniResult.Ok -> s.value
                         is AniResult.Err -> emptyList()
                     }
-                    val newest = seasons.firstOrNull()?.id
+                    // 「最新」是 seasonList() 插在最前面的虚拟季度, 内容 = 最近几季聚合
+                    val newest = seasons.firstOrNull { it.id == ANI_SEASON_ID_LATEST }?.id
+                        ?: seasons.firstOrNull()?.id
                     _seasonState.value = AniSeasonState.Success(
                         seasons = seasons,
                         selectedSeasonId = newest.orEmpty(),
@@ -444,7 +624,15 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     private val _seasonCoverCache = MutableStateFlow<Map<Long, String>>(emptyMap())
     val seasonCoverCache: StateFlow<Map<Long, String>> = _seasonCoverCache.asStateFlow()
 
-    /** 为番表条目并发拉取封面(去重, 已缓存的跳过; 8 路并发, 避免串行拉取过慢)。 */
+    /**
+     * 为番表条目并发拉取封面(去重, 已缓存的跳过; 8 路并发, 避免串行拉取过慢)。
+     *
+     * ★ 2026-12: 上限从 60 提到 [SEASON_COVER_PREFETCH_LIMIT]。
+     *   原因:「最新」季度现在是最近 3 季的聚合(约 200+ 条), 且已按首播时间倒序,
+     *   用户先看到的就是排在最前面的新番; 60 条在 3 列网格里只有 20 行,
+     *   往下滑两屏就没封面了。120 条 ≈ 40 行, 足够覆盖常态浏览深度,
+     *   再多就是白发请求(每条都要打一次 /v2/subjects/{id})。
+     */
     fun ensureSeasonCovers(items: List<com.android.purebilibili.data.model.animeko.AniScheduleItem>) {
         val missing = items.map { it.bangumiId }
             .distinct()
@@ -452,7 +640,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         if (missing.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
             val semaphore = Semaphore(8)
-            missing.take(60).map { sid ->
+            missing.take(SEASON_COVER_PREFETCH_LIMIT).map { sid ->
                 launch {
                     semaphore.withPermit {
                         when (val r = AnimekoRepository.subject(sid)) {

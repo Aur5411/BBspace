@@ -6,6 +6,7 @@ package com.android.purebilibili.data.repository
 
 import com.android.purebilibili.core.network.animeko.AnimekoNetwork
 import com.android.purebilibili.core.util.Logger
+import com.android.purebilibili.data.model.animeko.ANI_SEASON_ID_LATEST
 import com.android.purebilibili.data.model.animeko.AniAiringDay
 import com.android.purebilibili.data.model.animeko.AniAnimeSchedule
 import com.android.purebilibili.data.model.animeko.AniDanmaku
@@ -20,6 +21,9 @@ import com.android.purebilibili.data.model.animeko.AniSubjectBrief
 import com.android.purebilibili.data.model.animeko.AniSubjectDetail
 import com.android.purebilibili.data.model.animeko.AniTrends
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -43,6 +47,14 @@ const val ANI_SEARCH_MAX_LIMIT = 100
 
 /** 首页推荐单页上限(服务端 total=200, 一次最多给 100)。 */
 const val ANI_RECOMMEND_MAX_LIMIT = 100
+
+/**
+ * 「最新」聚合默认跨几个季度。
+ *
+ * 取 3：当季 + 前两季。新番刚开播时当季条目可能只有个位数，跨 3 季既能保证
+ * 「有新番就出现在列表里」，又不至于把去年同期的旧番混进来。
+ */
+const val ANI_LATEST_SEASON_SPAN = 3
 
 /** 追番模块统一返回包装, 便于 UI 侧区分「空」与「失败」。 */
 sealed interface AniResult<out T> {
@@ -191,24 +203,82 @@ object AnimekoRepository {
     /**
      * 当季新番 —— 「新番」页签。
      *
-     * 先取季度列表里最新的那一季, 再拉该季番表。
-     * 季度 id 形如 2026q4; 服务端按由新到旧返回, 所以直接取第一个。
+     * ★ 2026-12 改：不再是「只取最新一季原序返回」，而是
+     *   ① 并发拉「最近 [ANI_LATEST_SEASON_SPAN] 个季度」的番表（当季 + 前几季，
+     *      避免新番刚开播、当季条目还很少时页面空空，也保证「有新番就上来」）；
+     *   ② 按 bangumiId 去重（同一部番跨季重复出现时保留 begin 更早的那条）；
+     *   ③ 按首播时间 `begin` **从新到旧**排序。
+     *   排序在这里做而不是在 UI 层，是因为季度切换、刷新都走同一个入口，
+     *   放这里能保证任何路径拿到的都是同一个顺序。
      */
     suspend fun latestSeasonSubjects(): AniResult<List<AniScheduleItem>> =
         call("latest-season") {
             val seasons = api.seasons().list
-            val newest = seasons.firstOrNull() ?: error("没有可用的季度")
-            api.season(newest.id).list
+            if (seasons.isEmpty()) error("没有可用的季度")
+            val merged = loadSeasonsSpan(seasons.take(ANI_LATEST_SEASON_SPAN).map { it.id })
+            if (merged.isEmpty()) error("季度番表为空")
+            sortByBeginDesc(merged)
         }
 
-    /** 季度列表(供「新番」页签做季度切换)。 */
-    suspend fun seasonList(): AniResult<List<AniSeasonId>> = seasons()
+    /**
+     * 季度列表(供「新番」页签做季度切换)。
+     *
+     * 在最前面插入一个虚拟季度 [ANI_SEASON_ID_LATEST]（显示为「最新」），
+     * 它的内容是最近几季的聚合 —— 也就是 App 一进来默认看到的那一屏。
+     */
+    suspend fun seasonList(): AniResult<List<AniSeasonId>> = call("season-list") {
+        val seasons = api.seasons().list
+        buildList {
+            add(AniSeasonId(year = 0, season = "", id = ANI_SEASON_ID_LATEST))
+            addAll(seasons)
+        }
+    }
 
-    /** 指定季度的番表。 */
+    /** 指定季度的番表（按首播时间从新到旧）。 */
     suspend fun seasonSubjects(seasonId: String): AniResult<List<AniScheduleItem>> =
         call("season/$seasonId") {
-            api.season(seasonId).list
+            if (seasonId == ANI_SEASON_ID_LATEST) {
+                val seasons = api.seasons().list
+                sortByBeginDesc(
+                    loadSeasonsSpan(seasons.take(ANI_LATEST_SEASON_SPAN).map { it.id })
+                )
+            } else {
+                sortByBeginDesc(api.season(seasonId).list)
+            }
         }
+
+    /**
+     * 并发拉多个季度的番表并摊平。
+     *
+     * 单季失败不影响其他季（runCatching 兜住），避免一个季度挂了整页空白。
+     */
+    private suspend fun loadSeasonsSpan(seasonIds: List<String>): List<AniScheduleItem> =
+        coroutineScope {
+            seasonIds.map { id ->
+                async(Dispatchers.IO) {
+                    runCatching { api.season(id).list }.getOrDefault(emptyList())
+                }
+            }.awaitAll().flatten()
+        }
+
+    /**
+     * 番表排序 + 去重：首播时间从新到旧。
+     *
+     * 去重规则：同一 bangumiId 只保留一条；多条里取 begin 最早的
+     * （跨季重复时宁可显示首播那一季的日期，而不是重播日期）。
+     */
+    fun sortByBeginDesc(items: List<AniScheduleItem>): List<AniScheduleItem> {
+        if (items.size <= 1) return items
+        val deduped = LinkedHashMap<Long, AniScheduleItem>()
+        items.forEach { item ->
+            val key = if (item.bangumiId > 0L) item.bangumiId else item.name.hashCode().toLong()
+            val exist = deduped[key]
+            if (exist == null || item.beginMillis < exist.beginMillis) deduped[key] = item
+        }
+        return deduped.values.sortedWith(
+            compareByDescending<AniScheduleItem> { it.beginMillis }.thenBy { it.displayName }
+        )
+    }
 
     /** 趋势热榜(实测稳定返回约 24 条)。 */
     suspend fun trends(): AniResult<AniTrends> = call("trends") {

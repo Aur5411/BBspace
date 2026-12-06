@@ -391,13 +391,15 @@ object AniMediaSourceRepository {
             Logger.w(TAG, "源 ${source.id} 命中「${best.name}」与目标「${query.subjectName}」不匹配, 跳过")
             return emptyList()
         }
-        val entries = AniOnlineCatalog.splitPlayUrls(best.playUrl)
+        // ★ 2026-12: 多播放组时优先选「直链组」，别再固定取第 0 组去啃分享页。
+        //   例: 非凡 `feifan$$$ffm3u8`、Unity `ukyun$$$ukm3u8`、光速 `gsyun$$$gsm3u8`
+        //   第 0 组都是分享页/播放页，第 1 组才是 .../index.m3u8 直链。
+        val (groupName, entries) = AniOnlineCatalog.pickBestPlayGroup(best.playFrom, best.playUrl)
         // 该源没有目标集时不产出候选（宁缺勿错，避免播成别的集）
         val picked = AniOnlineCatalog.pickEpisode(entries, query.episodeSort, query.episodeName)
             ?: return emptyList()
 
-        val groupName = AniOnlineCatalog.firstPlayGroupName(best.playFrom)
-        // ★ 2026-10: 部分采集源(红牛/虎牙/Unity/极速/金鹰/豪华等)给的是 /share/xxx「分享页」,
+        // ★ 2026-10: 部分采集源(红牛/虎牙/Unity/金鹰/豪华等)给的是 /share/xxx「分享页」,
         //   不是一个能播的直链 —— 这里做二次解析, 从页面 JS 里还原出真正的 m3u8。
         val mediaUrl = resolveSharePageToMediaUrl(picked.url, baseUrl)
         return listOf(

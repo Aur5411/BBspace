@@ -69,6 +69,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -84,6 +85,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.launch
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -521,25 +523,87 @@ fun AnimePlayerScreen(
     // 收下所有「可直链播放」的候选作为自动换源队列；未起播时自动播第一条。
     // BT/磁力（.torrent / magnet）不能被播放器直接播放，不参与自动播放，
     // 需要用户到「换源」面板里查看，并交给外部 BT 客户端。
+    //
+    // ★ 2026-12 起播提速（用户反馈「番剧播放速度慢」）：
+    //   旧逻辑拿到**第一条**候选就立刻 setMediaItem，那条 CDN 若是死的/被墙的，
+    //   只能等 ExoPlayer 报错或 20s 看门狗超时才开始换下一个源 —— 体感就是
+    //   「点开转圈十几秒」。现在改成：候选 ≥2 条时先并发探测（AniPlaybackRacer），
+    //   谁先确认能播就用谁，探测失败的排到队列末尾。
+    //   检索本身是流式的（每来一个源更新一次 sourceState），所以竞速跑在
+    //   独立的 uiScope 里，不被新的 emission 取消；跑完前只更新队列。
+    val raceScope = rememberCoroutineScope()
+    var raceJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    // 每次 emission 都把最新的可播候选放这里；竞速协程在宽限期结束后读它，
+    // 这样「先到 1 个源」不会让竞速只拿 1 条候选白跑。
+    val pendingPlayable = remember { mutableStateOf<List<AniMediaCandidate>>(emptyList()) }
+
     LaunchedEffect(sourceState) {
         val st = sourceState
         if (st is AniSourceState.Success) {
             val playable = st.result.candidates.filter { it.playableDirectly }
-            failoverCandidates.value = playable
-            // ★ 2026-10: 检索改为流式后 sourceState 会被多次更新(每来一个源更新一次)。
-            //   只在「尚未起播」时重置换源索引并挑第一条开播 —— 首个可播候选到达即开播,
-            //   后续补充进来的源只更新队列, 不打断正在进行的播放/换源。
-            if (currentUrl == null) {
+            if (playable.isEmpty()) return@LaunchedEffect
+            pendingPlayable.value = playable
+
+            // 已起播：只更新队列（把当前源挪到队首，保证换源下标不漂），不打断播放
+            val playingUrl = currentUrl
+            if (playingUrl != null) {
+                val current = playable.firstOrNull { it.url == playingUrl }
+                failoverCandidates.value = listOfNotNull(current) + playable.filter { it.url != playingUrl }
                 failoverIndex.intValue = 0
-                // ★ v4.1.0: 已下载的集数**默认播本地缓存** —— local_cache 候选
-                //   在 loadMediaSources 里已插到最前, 这里再显式优先一次,
-                //   避免任何排序变化导致在线源抢在缓存前面。
-                val first = playable.firstOrNull { it.kind == AniMediaSourceKind.LOCAL.name }
-                    ?: playable.firstOrNull()
-                if (first != null) {
-                    currentSourceName = first.sourceName
-                    preferredSourceId = first.sourceId.takeIf { it.isNotBlank() }
-                    currentUrl = first.url
+                return@LaunchedEffect
+            }
+
+            // ★ v4.1.0: 已下载的集数**默认播本地缓存** —— 不走网络、无需竞速
+            val local = playable.firstOrNull { it.kind == AniMediaSourceKind.LOCAL.name }
+            if (local != null) {
+                failoverCandidates.value = listOf(local) + playable.filter { it.url != local.url }
+                failoverIndex.intValue = 0
+                currentSourceName = local.sourceName
+                preferredSourceId = local.sourceId.takeIf { it.isNotBlank() }
+                currentUrl = local.url
+                return@LaunchedEffect
+            }
+
+            // 尚未起播：同一时刻只允许一轮竞速
+            if (raceJob?.isActive == true) return@LaunchedEffect
+            raceJob = raceScope.launch {
+                // 宽限期：流式检索每来一个源就 emit 一次，等一小会儿能凑到更多候选，
+                // 竞速才有意义。这 600ms 远小于旧逻辑动辄十几秒的空转。
+                kotlinx.coroutines.delay(STARTUP_RACE_GRACE_MS)
+                if (currentUrl != null) return@launch
+                val targets = pendingPlayable.value
+                // ★ 首个可用源一确认就开播，不等其它探测跑完（实测：等全部会把
+                //   160ms 的最快源拖到 1.9s）。
+                AniPlaybackRacer.raceStream(targets).collect { ev ->
+                    when (ev) {
+                        is AniRaceEvent.FirstUsable -> {
+                            if (currentUrl == null) {
+                                currentSourceName = ev.candidate.sourceName
+                                preferredSourceId = ev.candidate.sourceId.takeIf { it.isNotBlank() }
+                                currentUrl = ev.candidate.url
+                            }
+                        }
+                        is AniRaceEvent.Settled -> {
+                            // 队列落地，保证 Player.Listener 里的自动换源有完整下一跳；
+                            // 已起播时把当前源挪到队首，避免换源下标漂移。
+                            val playing = currentUrl
+                            failoverCandidates.value = if (playing == null) {
+                                ev.ordered
+                            } else {
+                                val cur = ev.ordered.firstOrNull { it.url == playing }
+                                listOfNotNull(cur) + ev.ordered.filter { it.url != playing }
+                            }
+                            failoverIndex.intValue = 0
+                            if (currentUrl == null) {
+                                val first = ev.ordered.firstOrNull()
+                                if (first != null) {
+                                    currentSourceName = first.sourceName
+                                    preferredSourceId = first.sourceId.takeIf { it.isNotBlank() }
+                                    currentUrl = first.url
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1393,7 +1457,10 @@ private fun AniQualitySheetContent(
 }
 
 /** 起播看门狗：URL 生效后多久仍未进入 READY 就判定该源不可用并自动换源。 */
-private const val SOURCE_FAILOVER_WATCHDOG_MS = 20_000L
+private const val SOURCE_FAILOVER_WATCHDOG_MS = 12_000L
+
+// 起播竞速的宽限期: 等流式检索多吐一两个源再并发探测, 远小于旧逻辑的等超时。
+private const val STARTUP_RACE_GRACE_MS = 600L
 
 /**
  * 「磁力/种子源」面板内容。

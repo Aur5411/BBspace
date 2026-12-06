@@ -65,6 +65,7 @@ import com.android.purebilibili.core.ui.components.AppIconButton
 import com.android.purebilibili.core.ui.components.AppText
 import com.android.purebilibili.core.ui.components.AppTextButton
 import com.android.purebilibili.data.model.animeko.AniCategoryCatalog
+import com.android.purebilibili.data.model.animeko.AniScheduleItem
 import com.android.purebilibili.data.model.animeko.displayName
 
 /** 首页页签定义。二级入口(我的→追番)最前面多一个「我的追番」收藏列表。 */
@@ -268,7 +269,7 @@ fun AnimeFollowScreen(
                         2 -> CategoryTab(
                             state = categoryState,
                             onSubjectClick = onSubjectClick,
-                            onSelectTag = { viewModel.selectCategory(it) },
+                            onSelect = { tag, year -> viewModel.selectCategory(tag, year) },
                             onLoadMore = { viewModel.loadMoreCategory() },
                         )
 
@@ -429,24 +430,53 @@ private fun TrendsTab(
     }
 }
 
-/** 「分类」页签: 分类 chips + 该分类的网格(可翻页)。 */
+/** 「分类」页签: 年份筛选 + 分类 chips + 该筛选条件的网格(可翻页)。 */
 @Composable
 private fun CategoryTab(
     state: AniCategoryState,
     onSubjectClick: (Long) -> Unit,
-    onSelectTag: (String) -> Unit,
+    onSelect: (tag: String, year: String) -> Unit,
     onLoadMore: () -> Unit,
 ) {
     var showAllCategories by remember { mutableStateOf(false) }
-    var selectedTag by remember { mutableStateOf(AniCategoryCatalog.primary.first()) }
+    // ★ 默认「不限题材」: 服务端 tags 是 AND 语义，实测「2026+剧情」全站只有 5 条，
+    //   默认就锁某个题材会让首屏几乎空掉。不限题材时只用年份标签（tags=2026，
+    //   实测 400 条池子、纯度约 88%），进去就能看到整季新番。
+    var selectedTag by remember { mutableStateOf("") }
+
+    // ★ 默认选「今年」而不是「全部年份」:
+    //   服务端按相关性返回, 「剧情」这类大标签的首屏全是 1990-2010 的老番,
+    //   默认锁今年 + 首播日倒序, 进来看到的就是最新的一批。
+    var selectedYear by remember { mutableStateOf(AniCategoryCatalog.yearTags().first()) }
+    val yearTags = remember { listOf("") + AniCategoryCatalog.yearTags() }
 
     // 记住外部选中的标签(点 chip 时同步)
-    if (state is AniCategoryState.Success && state.tag != selectedTag) {
-        selectedTag = state.tag
+    if (state is AniCategoryState.Success) {
+        if (state.tag != selectedTag) selectedTag = state.tag
+        if (state.year != selectedYear) selectedYear = state.year
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // 分类筛选条
+        // ── 年份筛选条 ──────────────────────────────────────────────
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            contentPadding = PaddingValues(vertical = 2.dp),
+        ) {
+            items(yearTags, key = { "year-${it.ifBlank { "all" }}" }) { year ->
+                AniCategoryChip(
+                    label = year.ifBlank { "全部年份" },
+                    selected = year == selectedYear,
+                    onClick = {
+                        selectedYear = year
+                        onSelect(selectedTag, year)
+                    },
+                )
+            }
+        }
+
+        Spacer(Modifier.height(AppSpacingTokens.Micro))
+
+        // ── 分类筛选条 ──────────────────────────────────────────────
         if (showAllCategories) {
             LazyVerticalGrid(
                 columns = GridCells.Fixed(4),
@@ -472,7 +502,7 @@ private fun CategoryTab(
                             selected = tag == selectedTag,
                             onClick = {
                                 selectedTag = tag
-                                onSelectTag(tag)
+                                onSelect(tag, selectedYear)
                                 showAllCategories = false
                             },
                         )
@@ -491,13 +521,23 @@ private fun CategoryTab(
                         onClick = { showAllCategories = true },
                     )
                 }
+                item {
+                    AniCategoryChip(
+                        label = "不限题材",
+                        selected = selectedTag.isBlank(),
+                        onClick = {
+                            selectedTag = ""
+                            onSelect("", selectedYear)
+                        },
+                    )
+                }
                 items(AniCategoryCatalog.primary, key = { "primary-$it" }) { tag ->
                     AniCategoryChip(
                         label = tag,
                         selected = tag == selectedTag,
                         onClick = {
                             selectedTag = tag
-                            onSelectTag(tag)
+                            onSelect(tag, selectedYear)
                         },
                     )
                 }
@@ -506,19 +546,27 @@ private fun CategoryTab(
 
         Spacer(Modifier.height(AppSpacingTokens.ExtraSmall))
 
+        val conditionLabel = buildString {
+            append(selectedYear.ifBlank { "全部年份" })
+            if (selectedTag.isNotBlank()) {
+                append(" · ")
+                append(selectedTag)
+            }
+        }
+
         when (val st = state) {
             is AniCategoryState.Idle -> {
-                // 首次进入: 自动加载默认分类
-                LaunchedEffect(Unit) { onSelectTag(selectedTag) }
+                // 首次进入: 自动加载默认筛选条件
+                LaunchedEffect(Unit) { onSelect(selectedTag, selectedYear) }
                 AniEmptyState(text = "选择一个分类开始浏览")
             }
 
-            is AniCategoryState.Loading -> AniEmptyState(text = "「${selectedTag}」加载中…")
+            is AniCategoryState.Loading -> AniEmptyState(text = "「$conditionLabel」加载中…")
 
             is AniCategoryState.Error -> AniEmptyState(
-                text = "「${st.tag}」加载失败",
+                text = "「$conditionLabel」加载失败",
                 hint = st.message,
-                onRetry = { onSelectTag(st.tag) },
+                onRetry = { onSelect(st.tag, st.year) },
             )
 
             is AniCategoryState.Success -> AniPagedGrid(
@@ -533,13 +581,31 @@ private fun CategoryTab(
                 scoreOf = { it.scoreOrNull },
                 onSubjectClick = { onSubjectClick(it.id) },
                 onLoadMore = onLoadMore,
-                emptyHint = "「${st.tag}」暂时没有内容",
+                emptyHint = "「${st.year.ifBlank { "全部年份" }}" +
+                    (if (st.tag.isBlank()) "" else " · ${st.tag}") + "」暂时没有内容",
             )
         }
     }
 }
 
-/** 「新番」页签: 季度切换 + 番表。 */
+/** 首页「新番」页签的一个月份分组。 */
+private data class SeasonGroup(
+    val key: String,
+    val label: String,
+    val items: List<AniScheduleItem>,
+)
+
+/**
+ * 「新番」页签: 季度切换 + **按首播时间从新到旧**的番表。
+ *
+ * ★ 2026-12 改版要点:
+ *   1. 排序: 一律按 [AniScheduleItem.beginMillis] 倒序。数据层已经排过一次,
+ *      这里再兜一次 —— 状态可能来自旧缓存或被别处构造, UI 自己保证顺序不错。
+ *   2. 布局: 从「一整块无边界的 3 列网格」改成「按月份分组的 3 列网格」,
+ *      每个分组前有一条月份标题(如「2026 年 12 月 · 8 部」), 一眼能看出
+ *      哪些是刚开播的新番, 也让长列表有分段感。
+ *   3. 顶部加一行说明「共 N 部 · 按首播时间从新到旧」, 把排序规则讲明白。
+ */
 @Composable
 private fun SeasonTab(
     state: AniSeasonState,
@@ -556,51 +622,132 @@ private fun SeasonTab(
             onRetry = onRetry,
         )
 
-        is AniSeasonState.Success -> Column(modifier = Modifier.fillMaxSize()) {
-            if (st.seasons.isNotEmpty()) {
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.padding(vertical = 2.dp),
-                ) {
-                    items(st.seasons, key = { it.id }) { season ->
-                        AniCategoryChip(
-                            label = season.displayName,
-                            selected = season.id == st.selectedSeasonId,
-                            onClick = { onSelectSeason(season.id) },
-                        )
-                    }
-                }
-                Spacer(Modifier.height(AppSpacingTokens.ExtraSmall))
+        is AniSeasonState.Success -> {
+            // UI 层兜底排序 + 去重(数据层已排过, 这里防止旧状态/外部构造破坏顺序)
+            val sorted = remember(st.items) {
+                st.items
+                    .distinctBy { if (it.bangumiId > 0L) it.bangumiId else it.name.hashCode().toLong() }
+                    .sortedWith(
+                        compareByDescending<AniScheduleItem> { it.beginMillis }
+                            .thenBy { it.displayName }
+                    )
             }
-            if (st.items.isEmpty()) {
-                AniEmptyState(text = "该季度暂无番表")
-            } else {
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(3),
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(
-                        top = AppSpacingTokens.Small,
-                        bottom = AppSpacingTokens.Large,
-                    ),
-                    horizontalArrangement = Arrangement.spacedBy(AppSpacingTokens.Small),
-                    verticalArrangement = Arrangement.spacedBy(AppSpacingTokens.Small),
-                ) {
-                    itemsIndexed(
-                        st.items.distinctBy { it.bangumiId },
-                        key = { _, item -> "season-${item.bangumiId}" },
-                    ) { _, item ->
-                        AniSubjectCard(
-                            cover = coverCache[item.bangumiId].orEmpty(),
-                            title = item.displayName,
-                            subtitle = item.begin.take(10).ifBlank { null },
-                            badge = if (item.mikanId != null) "BT" else null,
-                            onClick = { onSubjectClick(item.bangumiId) },
-                        )
+            val groups = remember(sorted) { groupSeasonByMonth(sorted) }
+
+            Column(modifier = Modifier.fillMaxSize()) {
+                if (st.seasons.isNotEmpty()) {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(vertical = 2.dp),
+                    ) {
+                        items(st.seasons, key = { it.id }) { season ->
+                            AniCategoryChip(
+                                label = season.displayName,
+                                selected = season.id == st.selectedSeasonId,
+                                onClick = { onSelectSeason(season.id) },
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(AppSpacingTokens.ExtraSmall))
+                }
+                if (sorted.isEmpty()) {
+                    AniEmptyState(text = "该季度暂无番表")
+                } else {
+                    AppText(
+                        text = "共 ${sorted.size} 部 · 按首播时间从新到旧",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(
+                            start = AppSpacingTokens.Small,
+                            bottom = AppSpacingTokens.ExtraSmall,
+                        ),
+                    )
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(3),
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(
+                            bottom = AppSpacingTokens.Large,
+                        ),
+                        horizontalArrangement = Arrangement.spacedBy(AppSpacingTokens.Small),
+                        verticalArrangement = Arrangement.spacedBy(AppSpacingTokens.Small),
+                    ) {
+                        groups.forEach { group ->
+                            item(
+                                key = "season-header-${group.key}",
+                                span = { GridItemSpan(maxLineSpan) },
+                            ) {
+                                SeasonGroupHeader(
+                                    label = group.label,
+                                    count = group.items.size,
+                                )
+                            }
+                            items(
+                                items = group.items,
+                                key = { item ->
+                                    "season-${item.bangumiId}-${item.name.hashCode()}"
+                                },
+                            ) { item ->
+                                AniSubjectCard(
+                                    cover = coverCache[item.bangumiId].orEmpty(),
+                                    title = item.displayName,
+                                    subtitle = item.beginDate.ifBlank { null },
+                                    badge = if (item.mikanId != null) "BT" else null,
+                                    onClick = { onSubjectClick(item.bangumiId) },
+                                )
+                            }
+                        }
                     }
                 }
             }
         }
     }
+}
+
+/** 月份分组标题: 「2026 年 12 月」+ 该月部数。 */
+@Composable
+private fun SeasonGroupHeader(label: String, count: Int) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = AppSpacingTokens.Small, bottom = 2.dp),
+    ) {
+        AppText(
+            text = label,
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.primary,
+        )
+        Spacer(Modifier.width(6.dp))
+        AppText(
+            text = "$count 部",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+/**
+ * 把已排好序的番表按月份切段。
+ *
+ * 入参必须已是倒序(调用方负责), 这里只按 [AniScheduleItem.beginDate] 的
+ * `yyyy-MM` 前缀分组, 用 LinkedHashMap 保序 —— 于是分组顺序天然也是从新到旧。
+ */
+private fun groupSeasonByMonth(items: List<AniScheduleItem>): List<SeasonGroup> {
+    if (items.isEmpty()) return emptyList()
+    val buckets = LinkedHashMap<String, MutableList<AniScheduleItem>>()
+    items.forEach { item ->
+        val key = item.beginDate.take(7).ifBlank { "unknown" }
+        buckets.getOrPut(key) { mutableListOf() }.add(item)
+    }
+    return buckets.map { (key, list) -> SeasonGroup(key, seasonMonthLabel(key), list) }
+}
+
+/** `2026-12` → 「2026 年 12 月」; 解析不出来给「播出时间未定」。 */
+private fun seasonMonthLabel(key: String): String {
+    if (key.length < 7) return "播出时间未定"
+    val year = key.substring(0, 4)
+    val month = key.substring(5, 7).trimStart('0').ifEmpty { "0" }
+    return "$year 年 $month 月"
 }
 
 /**

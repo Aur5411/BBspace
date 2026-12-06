@@ -16,6 +16,9 @@ import kotlinx.serialization.Serializable
 //    {"list":[{"year":2026,"season":"AUTUMN","id":"2026q4"}, ...]}
 // ============================================================
 
+/** 「最新」伪季度 id: 跨最近几个季度聚合, 按首播时间从新到旧排列。 */
+const val ANI_SEASON_ID_LATEST = "latest"
+
 @Serializable
 data class AniSeasonId(
     val year: Int = 0,
@@ -31,6 +34,7 @@ data class AniSeasonIdList(
 /** 季度中文名, 用于筛选条展示。 */
 val AniSeasonId.displayName: String
     get() {
+        if (id == ANI_SEASON_ID_LATEST) return "最新"
         val seasonCn = when (season.uppercase()) {
             "WINTER" -> "冬季"
             "SPRING" -> "春季"
@@ -65,6 +69,53 @@ data class AniScheduleItem(
     /** 优先展示中文别名, 没有则回退原名。 */
     val displayName: String
         get() = aliases.firstOrNull { it.any { c -> c.code in 0x4E00..0x9FFF } } ?: name
+
+    /**
+     * 首播时间戳(毫秒)。解析失败返回 [Long.MIN_VALUE] —— 排序时自然沉到末尾。
+     *
+     * `begin` 是 ISO-8601 UTC（服务端形如 `2026-11-25T12:00:00Z`），
+     * 先按 `Instant` 解析；个别源给的可能是本地时间串，再退回
+     * `OffsetDateTime`（补 `T` / 补 `Z`）试一次，仍失败才给最小值。
+     */
+    val beginMillis: Long
+        get() {
+            if (begin.isBlank()) return Long.MIN_VALUE
+            val parsed = runCatching { java.time.Instant.parse(begin).toEpochMilli() }
+                .getOrNull()
+            if (parsed != null) return parsed
+            return runCatching {
+                val normalized = begin.replace(" ", "T").trimEnd('Z')
+                java.time.OffsetDateTime.parse("${normalized}Z").toInstant().toEpochMilli()
+            }.getOrDefault(Long.MIN_VALUE)
+        }
+
+    /** 展示用的播出日期（yyyy-MM-dd），解析不出来就给空串。 */
+    val beginDate: String
+        get() {
+            val millis = beginMillis
+            if (millis == Long.MIN_VALUE) return begin.take(10)
+            return java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+                .format(java.util.Date(millis))
+        }
+
+    /** 相对时间文案，如「3 天前」「2026-08-01」。 */
+    val beginRelative: String
+        get() {
+            val millis = beginMillis
+            if (millis == Long.MIN_VALUE) return ""
+            val diff = System.currentTimeMillis() - millis
+            if (diff < 0) return "即将播出"
+            val minute = 60_000L
+            val hour = 60 * minute
+            val day = 24 * hour
+            return when {
+                diff < minute -> "刚刚"
+                diff < hour -> "${diff / minute} 分钟前"
+                diff < day -> "${diff / hour} 小时前"
+                diff < 30 * day -> "${diff / day} 天前"
+                else -> beginDate
+            }
+        }
 }
 
 @Serializable

@@ -316,10 +316,16 @@ object AniWebSourceFetcher {
         }
 
         // 2) MacCMS 播放器全局变量 player_aaaa = {...,"url":"..."}
-        PLAYER_AAAA_REGEX.find(html)?.let { m ->
-            val u = m.groupValues[1].replace("\\/", "/")
-            if (u.startsWith("http")) return u
-        }
+        //
+        // ★★ 2026-12 关键修复 ★★
+        //   旧正则: player_aaaa\s*=\s*\{[^}]*?"url"\s*:\s*"([^"]+)"
+        //   `[^}]*?` 跨不过嵌套对象，而 MacCMS 标准模板里 player_aaaa 普遍带
+        //   "vod_data":{"vod_name":"...","vod_class":"..."} 这一层，于是正则
+        //   在第一个 `}` 处就停死，**任何**标准 MacCMS 播放页都提不到直链。
+        //   实测后果: 叽哔 / 番茄 / 动漫共和国 / 影视森林 / 追剧影院 等站全部
+        //   报 play-no-m3u8，被误判成「源失效」——其实站点好好的。
+        //   现改为「先按括号配平切出整个 player_aaaa 对象，再在块内取 url」。
+        extractPlayerUrl(html, pageUrl)?.let { return it }
 
         // 3) 明文直链
         PLAIN_VIDEO_REGEX.find(html)?.let { return it.value }
@@ -335,8 +341,68 @@ object AniWebSourceFetcher {
         return null
     }
 
+    /**
+     * 从 `player_xxx = {...}` 里取出可播地址。
+     *
+     * 兼容：
+     *   - JSON 里 `\/` 转义的斜杠（MacCMS 一律这么输出）；
+     *   - 页面存在多个播放器变量时，取第一个真的带 http 直链的；
+     *   - 相对路径（如 `/20260116/xxx/index.m3u8`）按当前播放页 host 补全成绝对地址；
+     *   - `encrypt != 0` 的站点（嘀嗒/热播之家/秋之动漫那类「播放器标识+加密串」）
+     *     取不到 http 时会自然返回 null，交给上层按「该源不可用」处理。
+     */
+    private fun extractPlayerUrl(html: String, pageUrl: String): String? {
+        PLAYER_VAR_REGEX.findAll(html).forEach { match ->
+            // match.range.last 指向 `{`（正则以 `\{` 结尾）
+            val block = sliceBalancedJson(html, match.range.last) ?: return@forEach
+            PLAYER_URL_FIELD_REGEX.findAll(block).forEach fieldLoop@ { field ->
+                val url = field.groupValues[1].replace("\\/", "/").trim()
+                if (url.isEmpty()) return@fieldLoop
+                if (!VIDEO_HINT_REGEX.containsMatchIn(url)) return@fieldLoop
+                return if (url.startsWith("http")) url else absolutize(url, pageUrl)
+            }
+        }
+        return null
+    }
+
+    /**
+     * 从 [braceStart] 处的 `{` 开始，按括号配平（跳过字符串内部）切出完整 JSON 块。
+     * 找不到配平就直接返回 null（不猜）。
+     */
+    private fun sliceBalancedJson(html: String, braceStart: Int): String? {
+        if (braceStart !in html.indices || html[braceStart] != '{') return null
+        var depth = 0
+        var inString = false
+        var escaped = false
+        val limit = minOf(html.length, braceStart + MAX_PLAYER_BLOCK_CHARS)
+        for (i in braceStart until limit) {
+            val c = html[i]
+            when {
+                escaped -> escaped = false
+                inString && c == '\\' -> escaped = true
+                c == '"' -> inString = !inString
+                inString -> Unit
+                c == '{' -> depth++
+                c == '}' -> {
+                    depth--
+                    if (depth == 0) return html.substring(braceStart, i + 1)
+                }
+            }
+        }
+        return null
+    }
+
     private val DATA_PLAY_REGEX = Regex("""data-play=["']([A-Za-z0-9+/=]{20,})["']""")
-    private val PLAYER_AAAA_REGEX = Regex("""player_aaaa\s*=\s*\{[^}]*?"url"\s*:\s*"([^"]+)"""")
+
+    /** 匹配所有播放器变量声明，如 `player_aaaa = {`、`player_video={"`。 */
+    private val PLAYER_VAR_REGEX = Regex("player_[A-Za-z0-9_]+\\s*=\\s*\\{")
+
+    /** 在 player 对象块里取 "url" 字段（值为空串的行也会匹配，由调用方过滤）。 */
+    private val PLAYER_URL_FIELD_REGEX = Regex("\"url\"\\s*:\\s*\"([^\"]*)\"")
+
+    /** 单个播放器对象的扫描上限，防止畸形页面把整个 HTML 反复扫一遍。 */
+    private const val MAX_PLAYER_BLOCK_CHARS = 8_000
+
     private val PLAIN_VIDEO_REGEX = Regex("""https?://[^"'<>\s\\]+\.(?:m3u8|mp4)[^"'<>\s\\]*""")
     private val IFRAME_REGEX = Regex("""<iframe[^>]+(?:src|data-src)=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
     private val VIDEO_HINT_REGEX = Regex("""\.(m3u8|mp4)($|[?#])""")

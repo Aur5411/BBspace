@@ -140,9 +140,12 @@ android {
         // 5.4.7: 番剧播放页单集吐槽内联渲染 Bangumi 表情 (bgmN) (内置125个表情资源)
         // 5.4.8: 换源检索校验条目名, 防止播错片(点这部播另一部)
         // 5.4.9: 播放页单集吐槽站点不可用时默认隐藏(不显示提示)
+        // 5.6.0: 番剧源大修(剔除失效源/新增光速+哔嘀/修 MacCMS player_aaaa 嵌套解析)
+        //        + 新番页按首播时间倒序分月展示 + 起播多源并发竞速(AniPlaybackRacer)
+        //        + 分类页新增年份筛选(默认今年/按首播日倒序) + 推荐每次开App随机换一批
         //        同 applicationId + 同签名 + versionCode 递增 => 可直接覆盖安装旧版
-        versionCode = 55000
-        versionName = "5.5.0"
+        versionCode = 56001
+        versionName = "5.6.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
